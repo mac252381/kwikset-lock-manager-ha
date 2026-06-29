@@ -1,0 +1,93 @@
+{
+  "title": "Kwikset Lock Manager",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Kwikset Lock Manager",
+        "description": "Choose the Z-Wave lock and optional helper entities.",
+        "data": {
+          "name": "Name",
+          "lock_entity_id": "Lock entity",
+          "battery_entity_id": "Battery sensor",
+          "door_sensor_entity_id": "Door/contact sensor",
+          "notify_service": "Notify service"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This lock is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Kwikset Lock Manager options",
+        "data": {
+          "name": "Name",
+          "lock_entity_id": "Lock entity",
+          "battery_entity_id": "Battery sensor",
+          "door_sensor_entity_id": "Door/contact sensor",
+          "notify_service": "Notify service"
+        }
+      }
+    }
+  },
+  "services": {
+    "refresh_capabilities": {
+      "name": "Refresh capabilities",
+      "description": "Query Z-Wave JS for lock user and credential capabilities."
+    },
+    "refresh_users": {
+      "name": "Refresh users",
+      "description": "Query Z-Wave JS for lock users and reconcile local metadata."
+    },
+    "create_or_update_user": {
+      "name": "Create or update user",
+      "description": "Create or update a lock user and optionally set a PIN credential."
+    },
+    "set_pin": {
+      "name": "Set PIN",
+      "description": "Set or replace a PIN credential without storing it."
+    },
+    "activate_user": {
+      "name": "Activate user",
+      "description": "Make an existing lock user active."
+    },
+    "deactivate_user": {
+      "name": "Deactivate user",
+      "description": "Make an existing lock user inactive."
+    },
+    "delete_credential": {
+      "name": "Delete credential",
+      "description": "Delete one PIN credential from a lock user."
+    },
+    "delete_user": {
+      "name": "Delete user",
+      "description": "Delete one lock user and their credentials."
+    },
+    "create_temporary_user": {
+      "name": "Create temporary user",
+      "description": "Create a Home Assistant-enforced temporary user."
+    },
+    "extend_temporary_user": {
+      "name": "Extend temporary user",
+      "description": "Change a temporary user's end datetime."
+    },
+    "expire_user_now": {
+      "name": "Expire user now",
+      "description": "Immediately apply a user's expiration behavior."
+    },
+    "reconcile_schedules": {
+      "name": "Reconcile schedules",
+      "description": "Run Home Assistant-enforced schedule reconciliation now."
+    },
+    "export_metadata": {
+      "name": "Export metadata",
+      "description": "Return local metadata without PINs or credential data."
+    },
+    "import_metadata": {
+      "name": "Import metadata",
+      "description": "Import local metadata without PINs or credential data."
+    }
+  }
+}

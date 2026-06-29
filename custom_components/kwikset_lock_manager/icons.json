@@ -1,0 +1,18 @@
+{
+  "services": {
+    "refresh_capabilities": { "service": "mdi:clipboard-check-outline" },
+    "refresh_users": { "service": "mdi:account-sync" },
+    "create_or_update_user": { "service": "mdi:account-edit" },
+    "set_pin": { "service": "mdi:key-plus" },
+    "activate_user": { "service": "mdi:account-check" },
+    "deactivate_user": { "service": "mdi:account-cancel" },
+    "delete_credential": { "service": "mdi:key-remove" },
+    "delete_user": { "service": "mdi:account-remove" },
+    "create_temporary_user": { "service": "mdi:account-clock" },
+    "extend_temporary_user": { "service": "mdi:timer-plus-outline" },
+    "expire_user_now": { "service": "mdi:timer-off" },
+    "reconcile_schedules": { "service": "mdi:calendar-sync" },
+    "export_metadata": { "service": "mdi:download" },
+    "import_metadata": { "service": "mdi:upload" }
+  }
+}

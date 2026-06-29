@@ -1,0 +1,275 @@
+refresh_capabilities:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+refresh_users:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+create_or_update_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    display_name:
+      selector:
+        text:
+    category:
+      selector:
+        select:
+          options:
+            - Family
+            - Permanent
+            - Temporary guest
+            - Contractor
+            - Cleaner
+            - House sitter
+            - Emergency/neighbor
+            - Other
+    user_type:
+      default: general
+      selector:
+        select:
+          options:
+            - general
+            - non_access
+    active:
+      default: true
+      selector:
+        boolean:
+    pin:
+      selector:
+        text:
+          type: password
+    confirm_pin:
+      selector:
+        text:
+          type: password
+    credential_slot:
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    schedule_type:
+      default: permanent
+      selector:
+        select:
+          options:
+            - permanent
+            - temporary_date_range
+            - one_time
+            - contractor
+            - disabled
+    start_datetime:
+      selector:
+        datetime:
+    end_datetime:
+      selector:
+        datetime:
+    allowed_days:
+      selector:
+        select:
+          multiple: true
+          options:
+            - mon
+            - tue
+            - wed
+            - thu
+            - fri
+            - sat
+            - sun
+    allowed_start_time:
+      selector:
+        time:
+    allowed_end_time:
+      selector:
+        time:
+    expiration_behavior:
+      default: deactivate_user
+      selector:
+        select:
+          options:
+            - deactivate_user
+            - delete_credential
+            - delete_user
+    notes:
+      selector:
+        text:
+          multiline: true
+set_pin:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    pin:
+      required: true
+      selector:
+        text:
+          type: password
+    confirm_pin:
+      selector:
+        text:
+          type: password
+    credential_slot:
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+activate_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+deactivate_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+delete_credential:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    credential_slot:
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+delete_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+create_temporary_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    display_name:
+      selector:
+        text:
+    pin:
+      selector:
+        text:
+          type: password
+    confirm_pin:
+      selector:
+        text:
+          type: password
+    start_datetime:
+      selector:
+        datetime:
+    end_datetime:
+      selector:
+        datetime:
+    expiration_behavior:
+      default: deactivate_user
+      selector:
+        select:
+          options:
+            - deactivate_user
+            - delete_credential
+            - delete_user
+    notes:
+      selector:
+        text:
+          multiline: true
+extend_temporary_user:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+    end_datetime:
+      required: true
+      selector:
+        datetime:
+expire_user_now:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    user_id:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+reconcile_schedules:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+export_metadata:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+import_metadata:
+  fields:
+    config_entry_id:
+      selector:
+        text:
+    metadata:
+      required: true
+      selector:
+        object:
