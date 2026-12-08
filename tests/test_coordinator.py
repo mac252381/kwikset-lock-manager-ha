@@ -184,7 +184,7 @@ class CombinedLockTests(unittest.TestCase):
         async def go():
             await _init(manager)
             result = await manager.async_create_or_update_user(
-                {"user_id": 6, "display_name": "Alisia", "pin": "135790", "confirm_pin": "135790"}
+                {"user_id": 6, "display_name": "Guest A", "pin": "135790", "confirm_pin": "135790"}
             )
             return result
 
@@ -295,7 +295,7 @@ class CombinedLockTests(unittest.TestCase):
         self.assertEqual(manager.storage_mode, const.STORAGE_MODE_COMBINED)
 
     def test_scheduler_stops_hitting_lock_for_missing_user(self):
-        # v0.1.9 state for "Marjorie": metadata says PIN set, lock has nothing.
+        # v0.1.9 state for a temporary guest: metadata says PIN set, lock has nothing.
         lock = FakeKwikset918({1: "1111"})
         stored = {
             "storage_mode": "combined",
