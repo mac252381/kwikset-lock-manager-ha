@@ -8,7 +8,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .const import DEFAULT_KWIKSET_918_CAPABILITIES, DEFAULT_SETTINGS, STORAGE_KEY, STORAGE_VERSION
+from .const import DEFAULT_KWIKSET_918_CAPABILITIES, DEFAULT_SETTINGS, STORAGE_KEY, STORAGE_VERSION, VERSION
 from .models import contains_plaintext_secret, sanitize_for_storage
 
 
@@ -63,5 +63,6 @@ def export_safe_metadata(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "format": "kwikset_lock_manager_metadata",
         "version": STORAGE_VERSION,
+        "integration_version": VERSION,
         "data": clean,
     }

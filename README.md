@@ -6,7 +6,7 @@ This is the better fit for your prompt than a YAML-only package because the lock
 
 ## Target Environment
 
-- Home Assistant Core: 2026.6.4 or newer in the 2026.6 line
+- Home Assistant Core: 2026.12.0 or newer (tested on 2026.12.1; uses the `zwave_js.set_user`, `get_users` and `get_lock_usercode` actions)
 - Home Assistant OS: 18.0
 - Integration dependency: Z-Wave JS
 - Lock entity: `lock.living_room_front_door_lock`
@@ -65,14 +65,14 @@ tests/
 
 ## Dashboard Resource
 
-Add the frontend resource in **Settings > Dashboards > Resources**:
+Since 0.2.0 the integration serves its own copy of the card, so the card updates with the integration. Add (or change) the resource in **Settings > Dashboards > Resources**:
 
 ```yaml
-url: /local/kwikset_lock_manager/kwikset-lock-manager-card.js?v=1
+url: /kwikset_lock_manager_static/kwikset-lock-manager-card.js?v=0.2.0
 type: module
 ```
 
-If your browser keeps an old copy after updates, bump the version query string, for example `?v=2`.
+The old `/local/kwikset_lock_manager/kwikset-lock-manager-card.js` path still works if you keep copying `www/kwikset_lock_manager`. Use one resource, not both.
 
 ## Lovelace Card
 
@@ -93,13 +93,24 @@ title: Front Door Lock Manager
 7. Test the PIN at the lock.
 8. Leave **Destructive actions enabled** off until you intentionally need delete buttons.
 
+## Combined User/PIN Storage (Kwikset 918)
+
+The Kwikset 918 uses the legacy User Code command class: a user exists only while its slot holds a PIN. Z-Wave JS rejects creating a user without a PIN (`ZW0322`: "users and codes must be stored together"). The integration detects this once, records `storage_mode: combined`, and from then on:
+
+- Writes the user and PIN in one call (`zwave_js.set_user` with the credential, falling back to `zwave_js.set_lock_usercode`), then reads the slot back from the lock. If the lock doesn't report the user, the save fails with an error. It never reports success for a write the lock dropped.
+- Checks the new PIN against the other slots before writing. The comparison is in memory only; PINs are never stored. A lock "duplicate code" notification also flags the user.
+- Treats **Deactivate** as **Revoke code**: the PIN is removed from the lock. Restoring access means editing the user and entering a PIN.
+- Refuses future start times, day/time (contractor) windows and inactive users, because any PIN on this lock works immediately and HA can't re-enable a user without the PIN.
+
 ## Temporary Access
 
-Temporary, one-time, and contractor schedules are Home Assistant-enforced because this lock only reports `general` and `non_access` user types.
+Temporary and one-time schedules are Home Assistant-enforced.
 
-- Before a future start time, the integration creates the user inactive so the PIN is already on the lock but cannot unlock.
-- At the start time, the integration activates the user.
-- At the end time, the integration applies the selected expiration behavior: deactivate user, delete credential, or delete user.
+- On locks with separate user/credential storage, a future-dated user is created inactive and activated at the start time. Combined-storage locks (above) need the user created when access begins.
+- At the end time, the integration applies the expiration behavior. **Expiration is never blocked by the "Destructive actions" setting**, because it removes access. On combined-storage locks every expiration removes the PIN.
+- If an expiration or revocation fails, a persistent notification ("Lock access NOT revoked") is raised whatever the notification settings.
+- After 3 consecutive failed scheduled actions, the scheduler stops retrying that user and flags it, so it stops waking the battery-powered lock.
+- Contractor day/time windows use Home Assistant's configured timezone.
 - The scheduler reconciles on startup and every 5 minutes.
 
 Home Assistant must be running and connected to the lock for exact schedule transitions.
@@ -175,3 +186,25 @@ The `tests` folder covers the pure safety and scheduling logic without requiring
 ```powershell
 python -m unittest discover -s tests
 ```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+`tests/test_coordinator.py` runs the coordinator against a simulated Kwikset 918 (no Home Assistant install needed).
+
+## Changelog
+
+### 0.2.0
+- Fix: adding users on combined user/PIN locks (Kwikset 918, ZW0322). User and PIN are written together and checked on the lock before success is reported.
+- Fix: temporary users now expire on combined locks. Deactivate revokes the PIN, and expiration ignores the destructive-actions setting.
+- Fix: the scheduler retried missing users every 5 minutes because the "needs attention" flag cleared itself on each refresh.
+- Fix: contractor windows were evaluated in UTC instead of local time.
+- Fix: expired users were re-expired on every reconcile.
+- New: duplicate-PIN pre-check and handling of the lock's duplicate-code notification.
+- New: persistent notifications for failed revocation, jams, duplicate PINs, emergency and unknown users.
+- New: retries stop after 3 scheduled-action failures, and repeated audit entries are collapsed. The audit log now holds 500 entries.
+- New: the card is served from the integration (`/kwikset_lock_manager_static/`). Combined-lock UI hides Activate and shows Revoke code.
+- New: `hacs.json`; error messages keep Z-Wave codes but never include PIN data.

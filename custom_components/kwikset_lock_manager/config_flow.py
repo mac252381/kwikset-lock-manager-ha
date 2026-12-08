@@ -55,16 +55,11 @@ class KwiksetLockManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(config_entry: config_entries.ConfigEntry):
         """Return the options flow."""
 
-        return KwiksetLockManagerOptionsFlow(config_entry)
+        return KwiksetLockManagerOptionsFlow()
 
 
 class KwiksetLockManagerOptionsFlow(config_entries.OptionsFlow):
     """Handle options."""
-
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow."""
-
-        self.config_entry = config_entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         """Manage options."""

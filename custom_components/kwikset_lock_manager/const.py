@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "kwikset_lock_manager"
 NAME = "Kwikset Lock Manager"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 STORAGE_KEY = DOMAIN
 STORAGE_VERSION = 1
@@ -55,12 +55,38 @@ SERVICE_IMPORT_METADATA = "import_metadata"
 ZWAVE_DOMAIN = "zwave_js"
 ZWAVE_GET_CREDENTIAL_CAPABILITIES = "get_credential_capabilities"
 ZWAVE_GET_USERS = "get_users"
+ZWAVE_INVOKE_CC_API = "invoke_cc_api"
 ZWAVE_SET_USER = "set_user"
 ZWAVE_SET_CREDENTIAL = "set_credential"
 ZWAVE_DELETE_CREDENTIAL = "delete_credential"
 ZWAVE_DELETE_USER = "delete_user"
 ZWAVE_DELETE_ALL_CREDENTIALS = "delete_all_credentials"
 ZWAVE_DELETE_ALL_USERS = "delete_all_users"
+ZWAVE_USER_CODE_COMMAND_CLASS = 99
+ZWAVE_USER_STATUS_ENABLED = 1
+ZWAVE_USER_STATUS_DISABLED = 2
+ZWAVE_SET_LOCK_USERCODE = "set_lock_usercode"
+ZWAVE_CLEAR_LOCK_USERCODE = "clear_lock_usercode"
+ZWAVE_GET_LOCK_USERCODE = "get_lock_usercode"
+
+# How the lock stores users and PINs.
+# split: User Credential CC style; users and credentials are written separately.
+# combined: legacy User Code CC (e.g. Kwikset 918); a user exists only while its
+# slot holds a PIN, so "inactive" cannot be represented without the PIN.
+STORAGE_MODE_UNKNOWN = "unknown"
+STORAGE_MODE_SPLIT = "split"
+STORAGE_MODE_COMBINED = "combined"
+
+# Consecutive scheduled-action failures before the scheduler stops retrying a
+# user until someone acts on it (saves lock battery and log noise).
+MAX_SCHEDULE_FAILURES = 3
+
+# Read-back verification after a combined user/PIN write.
+VERIFY_ATTEMPTS = 3
+VERIFY_DELAY_SECONDS = 2.0
+
+FRONTEND_URL_BASE = "/kwikset_lock_manager_static"
+FRONTEND_CARD_FILENAME = "kwikset-lock-manager-card.js"
 
 USER_TYPE_GENERAL = "general"
 USER_TYPE_NON_ACCESS = "non_access"
@@ -157,4 +183,4 @@ DEFAULT_SETTINGS = {
 
 DELETE_ALL_CONFIRMATION = "DELETE ALL LOCK USERS"
 
-MAX_AUDIT_EVENTS = 50
+MAX_AUDIT_EVENTS = 500
