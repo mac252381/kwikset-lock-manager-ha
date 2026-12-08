@@ -154,6 +154,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(models.scheduled_action(user, later), "expire")
 
     def test_contractor_schedule_window(self):
+        models.set_local_timezone("UTC")
         now = datetime(2026, 6, 29, 15, 0, tzinfo=timezone.utc)
         user = {
             "schedule_type": "contractor",
@@ -168,6 +169,52 @@ class ModelTests(unittest.TestCase):
         outside = datetime(2026, 6, 29, 17, 0, tzinfo=timezone.utc)
         user["active"] = True
         self.assertEqual(models.scheduled_action(user, outside), "deactivate")
+
+    def test_contractor_window_uses_local_time_not_utc(self):
+        # Mon 08:00-17:00 Pacific. 16:00 UTC Monday is 08:00 PDT -> inside.
+        # 01:00 UTC Tuesday is 18:00 PDT Monday -> outside (v0.1.x said inside).
+        models.set_local_timezone("America/Los_Angeles")
+        try:
+            user = {
+                "schedule_type": "contractor",
+                "active": False,
+                "start_datetime": "2026-06-28T00:00:00+00:00",
+                "end_datetime": "2026-07-10T00:00:00+00:00",
+                "allowed_days": ["mon"],
+                "allowed_start_time": "08:00",
+                "allowed_end_time": "17:00",
+            }
+            inside = datetime(2026, 6, 29, 16, 0, tzinfo=timezone.utc)
+            self.assertEqual(models.scheduled_action(user, inside), "activate")
+            user["active"] = True
+            evening = datetime(2026, 6, 30, 1, 0, tzinfo=timezone.utc)
+            self.assertEqual(models.scheduled_action(user, evening), "deactivate")
+        finally:
+            models.set_local_timezone("UTC")
+
+    def test_missing_user_stays_flagged_across_refreshes(self):
+        metadata = {"7": {"user_id": 7, "pin_status": "set", "schedule_type": "temporary_date_range"}}
+        empty = {"max_users": 250, "users": []}
+        first = models.reconcile_metadata_with_lock_users(metadata, empty)
+        second = models.reconcile_metadata_with_lock_users(first, empty)
+        self.assertTrue(first["7"]["needs_attention"])
+        self.assertTrue(second["7"]["needs_attention"])
+        self.assertEqual(models.scheduled_action(second["7"]), "none")
+
+    def test_expired_user_is_not_expired_again(self):
+        user = {
+            "schedule_type": "temporary_date_range",
+            "active": False,
+            "lock_user_present": False,
+            "pin_status": "not_set",
+            "end_datetime": "2026-01-01T00:00:00+00:00",
+        }
+        self.assertEqual(models.scheduled_action(user), "none")
+
+    def test_duplicate_code_event(self):
+        self.assertTrue(models.is_duplicate_code_event({"type": 6, "event": 15}))
+        self.assertTrue(models.is_duplicate_code_event({"event_label": "New user code not added due to duplicate code"}))
+        self.assertFalse(models.is_duplicate_code_event({"event_label": "Keypad unlock operation"}))
 
     def test_one_time_user_expires_after_use_flag(self):
         user = {"schedule_type": "one_time", "active": True, "one_time_used": True}

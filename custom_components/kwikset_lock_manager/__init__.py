@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -37,6 +38,9 @@ from .const import (
     CREDENTIAL_RULE_SINGLE,
     DOMAIN,
     EXPIRATION_BEHAVIORS,
+    FRONTEND_CARD_FILENAME,
+    FRONTEND_URL_BASE,
+    VERSION,
     SCHEDULE_TYPES,
     SERVICE_ACTIVATE_USER,
     SERVICE_CREATE_OR_UPDATE_USER,
@@ -58,7 +62,10 @@ from .coordinator import KwiksetLockManager
 from .storage import KwiksetLockManagerStore
 from .websocket_api import async_register_websocket_api
 
+_LOGGER = logging.getLogger(__name__)
+
 PLATFORMS: list[str] = []
+FRONTEND_DIR = Path(__file__).parent / "frontend"
 
 BASE_SERVICE_SCHEMA = vol.Schema({vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string})
 
@@ -112,8 +119,30 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     if not hass.data[DOMAIN]["services_registered"]:
         _register_services(hass)
         async_register_websocket_api(hass)
+        await _async_register_frontend(hass)
         hass.data[DOMAIN]["services_registered"] = True
     return True
+
+
+async def _async_register_frontend(hass: HomeAssistant) -> None:
+    """Serve the bundled card from the integration so it updates with it.
+
+    Dashboard resource: /kwikset_lock_manager_static/kwikset-lock-manager-card.js?v=<version>
+    The old /local/kwikset_lock_manager/ copy keeps working if you prefer it.
+    """
+
+    card = FRONTEND_DIR / FRONTEND_CARD_FILENAME
+    if getattr(hass, "http", None) is None or not card.is_file():
+        return
+    try:
+        from homeassistant.components.http import StaticPathConfig  # noqa: PLC0415
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(FRONTEND_URL_BASE, str(FRONTEND_DIR), cache_headers=False)]
+        )
+        _LOGGER.debug("Serving Kwikset Lock Manager card v%s at %s/%s", VERSION, FRONTEND_URL_BASE, FRONTEND_CARD_FILENAME)
+    except Exception as err:  # noqa: BLE001 - the card is optional; never block setup
+        _LOGGER.warning("Could not register Kwikset Lock Manager card path: %s", err)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

@@ -50,22 +50,36 @@ from .const import (
     EXPIRATION_DELETE_CREDENTIAL,
     EXPIRATION_DELETE_USER,
     MAX_AUDIT_EVENTS,
+    MAX_SCHEDULE_FAILURES,
     PIN_STATUS_NEEDS_SYNC,
     PIN_STATUS_NOT_SET,
     PIN_STATUS_SET,
     SCHEDULE_DISABLED,
     SCHEDULE_ONE_TIME,
     SCHEDULE_PERMANENT,
+    SCHEDULE_CONTRACTOR,
+    SCHEDULE_STATUS_EXPIRED,
     SCHEDULE_TEMPORARY,
+    STORAGE_MODE_COMBINED,
+    STORAGE_MODE_SPLIT,
+    STORAGE_MODE_UNKNOWN,
     USER_TYPE_GENERAL,
     USER_TYPE_NON_ACCESS,
+    VERSION,
     ZWAVE_DELETE_CREDENTIAL,
     ZWAVE_DELETE_USER,
     ZWAVE_DOMAIN,
     ZWAVE_GET_CREDENTIAL_CAPABILITIES,
     ZWAVE_GET_USERS,
+    VERIFY_ATTEMPTS,
+    VERIFY_DELAY_SECONDS,
+    ZWAVE_CLEAR_LOCK_USERCODE,
+    ZWAVE_GET_LOCK_USERCODE,
+    ZWAVE_INVOKE_CC_API,
     ZWAVE_SET_CREDENTIAL,
+    ZWAVE_SET_LOCK_USERCODE,
     ZWAVE_SET_USER,
+    ZWAVE_USER_CODE_COMMAND_CLASS,
 )
 from .models import (
     LockManagerValidationError,
@@ -73,6 +87,7 @@ from .models import (
     default_user_metadata,
     event_label,
     extract_user_id_from_event,
+    is_duplicate_code_event,
     is_jammed_event,
     is_keypad_unlock_event,
     normalize_capabilities,
@@ -82,7 +97,9 @@ from .models import (
     reconcile_metadata_with_lock_users,
     sanitize_for_storage,
     schedule_status,
+    schedule_retries_exhausted,
     scheduled_action,
+    set_local_timezone,
     validate_credential_slot,
     validate_pin,
     validate_user_id,
@@ -91,6 +108,10 @@ from .scheduler import async_start_reconcile_timer
 from .storage import KwiksetLockManagerStore, export_safe_metadata
 
 _LOGGER = logging.getLogger(__name__)
+
+# Service-data keys that carry PIN material; errors from calls containing them
+# are never echoed to the UI or audit log.
+_SECRET_SERVICE_KEYS = {"credential_data", "usercode", "parameters"}
 
 
 class KwiksetLockManager:
@@ -159,6 +180,8 @@ class KwiksetLockManager:
         """Load state, attempt an initial refresh, and start listeners."""
 
         self.data = await self.store.async_load()
+        set_local_timezone(self.hass.config.time_zone)
+        self._migrate_storage_mode()
         self._resolve_lock_device_id()
         self._start_event_listener()
         self._start_scheduler()
@@ -173,6 +196,36 @@ class KwiksetLockManager:
             self._scheduler_unsubscribe()
             self._scheduler_unsubscribe = None
         self._unsubscribers.clear()
+
+    def _migrate_storage_mode(self) -> None:
+        """Detect combined-storage locks from earlier ZW0322 failures (v0.1.x data)."""
+
+        self.data.setdefault("storage_mode", STORAGE_MODE_UNKNOWN)
+        if self.data["storage_mode"] != STORAGE_MODE_UNKNOWN:
+            return
+        for entry in self.data.get("audit_log", []):
+            if entry.get("action") in ("combined_user_code_attempt", "combined_user_code_set") or (
+                entry.get("action") == "set_user_failed" and self._requires_combined_user_code(entry.get("message", ""))
+            ):
+                self.data["storage_mode"] = STORAGE_MODE_COMBINED
+                return
+
+    @property
+    def storage_mode(self) -> str:
+        """Return how the lock stores users and PINs."""
+
+        return self.data.get("storage_mode") or STORAGE_MODE_UNKNOWN
+
+    def _is_combined_lock(self) -> bool:
+        return self.storage_mode == STORAGE_MODE_COMBINED
+
+    async def _set_storage_mode(self, mode: str) -> None:
+        if self.storage_mode == mode:
+            return
+        async with self._lock:
+            self.data["storage_mode"] = mode
+            self._add_audit("storage_mode", f"Lock storage mode detected: {mode}", {"storage_mode": mode})
+            await self.store.async_save(self.data)
 
     async def _best_effort_refresh(self) -> None:
         """Refresh capabilities and users without failing setup."""
@@ -262,19 +315,43 @@ class KwiksetLockManager:
             )
             await self.store.async_save(self.data)
 
+        if is_duplicate_code_event(event_data):
+            await self._handle_duplicate_code_event(user_id, label)
+            return
         if user_id and not mapped_name:
-            await self._notify("Unknown lock user", f"Lock event from unmapped user ID {user_id}: {label}")
+            await self._notify("Unknown lock user", f"Lock event from unmapped user ID {user_id}: {label}", critical=True)
         if mapped_name and is_keypad_unlock_event(event_data):
             await self._notify("Lock keypad used", f"{mapped_name} used the keypad")
         if mapped_name and user and user.get("category") == CATEGORY_EMERGENCY:
-            await self._notify("Emergency code used", f"{mapped_name} used the lock")
+            await self._notify("Emergency code used", f"{mapped_name} used the lock", critical=True)
         if is_jammed_event(event_data):
-            await self._notify("Lock jammed", label)
+            await self._notify("Lock jammed", label, critical=True)
 
         if user_id:
             stored = self.data.get("users", {}).get(str(user_id))
             if stored and stored.get("one_time_used"):
                 await self.async_expire_user_now(user_id)
+
+    async def _handle_duplicate_code_event(self, user_id: int | None, label: str) -> None:
+        """Flag a user whose new PIN the lock rejected as a duplicate."""
+
+        timestamp = now_iso()
+        async with self._lock:
+            user = self.data.get("users", {}).get(str(user_id)) if user_id else None
+            if user:
+                user["needs_attention"] = True
+                user["pin_status"] = PIN_STATUS_NEEDS_SYNC
+                user["last_schedule_error"] = "Lock rejected the PIN as a duplicate of an existing code"
+                user["updated_at"] = timestamp
+                user["schedule_status"] = schedule_status(user)
+            self._add_audit("duplicate_code_rejected", label, {"user_id": user_id})
+            await self.store.async_save(self.data)
+        who = (user or {}).get("display_name") or (f"user {user_id}" if user_id else "a user")
+        await self._notify(
+            "Lock rejected duplicate PIN",
+            f"The lock refused the new PIN for {who} because it matches an existing code. Choose a different PIN.",
+            critical=True,
+        )
 
     async def async_get_data(self) -> dict[str, Any]:
         """Return safe state for the frontend."""
@@ -288,7 +365,9 @@ class KwiksetLockManager:
         )
         stats = self._stats(users)
         return {
+            "integration_version": VERSION,
             "config_entry_id": self.entry.entry_id,
+            "storage_mode": self.storage_mode,
             "config": {
                 "lock_entity_id": self.lock_entity_id,
                 "battery_entity_id": self.battery_entity_id,
@@ -354,7 +433,7 @@ class KwiksetLockManager:
         max_users = int(capabilities.get("max_users", 250))
         user_id = payload.get(ATTR_USER_ID) or self._assign_user_id(payload)
         user_id = validate_user_id(user_id, max_users)
-        pin = payload.get(ATTR_PIN)
+        pin = payload.get(ATTR_PIN) or None
         confirm_pin = payload.get(ATTR_CONFIRM_PIN)
         if pin:
             if confirm_pin is not None and pin != confirm_pin:
@@ -372,12 +451,35 @@ class KwiksetLockManager:
         active = bool(payload.get(ATTR_ACTIVE, True))
         if schedule_type == SCHEDULE_DISABLED:
             active = False
-        if schedule_type in (SCHEDULE_TEMPORARY, SCHEDULE_ONE_TIME) and payload.get(ATTR_START_DATETIME):
+        start_in_future = False
+        if schedule_type in (SCHEDULE_TEMPORARY, SCHEDULE_ONE_TIME, SCHEDULE_CONTRACTOR) and payload.get(ATTR_START_DATETIME):
             start = datetime.fromisoformat(str(payload[ATTR_START_DATETIME]).replace("Z", "+00:00"))
             if start.tzinfo is None:
                 start = start.replace(tzinfo=timezone.utc)
             if start.astimezone(timezone.utc) > datetime.now(timezone.utc):
                 active = False
+                start_in_future = True
+        end_value = payload.get(ATTR_END_DATETIME)
+        if end_value:
+            end = datetime.fromisoformat(str(end_value).replace("Z", "+00:00"))
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            if end.astimezone(timezone.utc) <= datetime.now(timezone.utc):
+                raise LockManagerValidationError("End datetime is already in the past")
+
+        display_name = str(payload.get(ATTR_DISPLAY_NAME) or f"User {user_id}").strip()
+        stored = self.data.get("users", {}).get(str(user_id), {})
+        present_on_lock = bool(stored.get("lock_user_present"))
+
+        if self._is_combined_lock():
+            self._validate_combined_request(schedule_type, active, start_in_future)
+            if not pin and not present_on_lock:
+                raise LockManagerValidationError(
+                    "This lock stores users and PINs together. Enter a PIN to add this user to the lock."
+                )
+
+        if pin:
+            await self._check_duplicate_pin(pin, exclude_slot=user_id)
 
         user_data: dict[str, Any] = {
             "user_id": user_id,
@@ -385,37 +487,67 @@ class KwiksetLockManager:
             "credential_rule": credential_rule,
             "active": active,
         }
-        display_name = str(payload.get(ATTR_DISPLAY_NAME) or f"User {user_id}").strip()
         max_name_length = int(capabilities.get("max_user_name_length") or 0)
         if max_name_length > 0:
             user_data["user_name"] = display_name[:max_name_length]
 
-        user_response = await self._call_zwave(ZWAVE_SET_USER, user_data, return_response=True)
-        assigned_user_id = int(self._response_field(user_response, "user_id", user_id))
-        credential_slot = payload.get(ATTR_CREDENTIAL_SLOT)
-        if credential_slot in ("", None):
-            credential_slot = None
-        elif credential_slot is not None:
-            credential_slot = validate_credential_slot(
-                credential_slot,
-                self._max_pin_slots(capabilities),
+        async with self._lock:
+            self._add_audit(
+                "create_or_update_requested",
+                f"Create/update requested for user {user_id}",
+                {"user_id": user_id, "display_name": display_name, "has_pin": bool(pin)},
             )
+            await self.store.async_save(self.data)
 
-        if pin:
-            credential_data: dict[str, Any] = {
-                "user_id": assigned_user_id,
-                "credential_type": CREDENTIAL_TYPE_PIN_CODE,
-                "credential_data": pin,
-            }
-            if credential_slot is not None:
-                credential_data["credential_slot"] = credential_slot
-            credential_response = await self._call_zwave(
-                ZWAVE_SET_CREDENTIAL,
-                credential_data,
-                return_response=True,
-            )
-            assigned_slot = self._response_field(credential_response, "credential_slot", credential_slot)
-            credential_slot = int(assigned_slot) if assigned_slot is not None else None
+        combined_user_code_used = False
+        credential_slot: int | None = None
+        if self._is_combined_lock():
+            if pin:
+                assigned_user_id = await self._set_user_code_combined(user_id, pin)
+                combined_user_code_used = True
+                credential_slot = assigned_user_id
+            else:
+                # Metadata-only edit (name, notes, category) of a user already on
+                # the lock. Nothing on the lock changes, so no Z-Wave write.
+                assigned_user_id = user_id
+                credential_slot = stored.get("credential_slot") or user_id
+        else:
+            try:
+                user_response = await self._set_user_with_fallback(user_data, allow_omit_active=active)
+                assigned_user_id = int(self._response_field(user_response, "user_id", user_id))
+                await self._set_storage_mode(STORAGE_MODE_SPLIT)
+            except HomeAssistantError as err:
+                if not self._requires_combined_user_code(err):
+                    raise
+                await self._set_storage_mode(STORAGE_MODE_COMBINED)
+                self._validate_combined_request(schedule_type, active, start_in_future)
+                if not pin:
+                    raise LockManagerValidationError(
+                        "This lock stores users and PINs together. Enter a PIN to add this user to the lock."
+                    ) from err
+                assigned_user_id = await self._set_user_code_combined(user_id, pin)
+                combined_user_code_used = True
+                credential_slot = assigned_user_id
+
+        if not combined_user_code_used:
+            requested_slot = payload.get(ATTR_CREDENTIAL_SLOT)
+            if requested_slot not in ("", None):
+                credential_slot = validate_credential_slot(requested_slot, self._max_pin_slots(capabilities))
+            if pin:
+                if credential_slot is None:
+                    credential_slot = validate_credential_slot(assigned_user_id, self._max_pin_slots(capabilities))
+                credential_response = await self._call_zwave(
+                    ZWAVE_SET_CREDENTIAL,
+                    {
+                        "user_id": assigned_user_id,
+                        "credential_type": CREDENTIAL_TYPE_PIN_CODE,
+                        "credential_data": pin,
+                        "credential_slot": credential_slot,
+                    },
+                    return_response=True,
+                )
+                assigned_slot = self._response_field(credential_response, "credential_slot", credential_slot)
+                credential_slot = int(assigned_slot) if assigned_slot is not None else None
 
         timestamp = now_iso()
         async with self._lock:
@@ -429,7 +561,6 @@ class KwiksetLockManager:
                     "user_type": user_type,
                     "credential_rule": credential_rule,
                     "active": active,
-                    "lock_user_present": True,
                     "credential_slot": credential_slot or existing.get("credential_slot"),
                     "pin_status": PIN_STATUS_SET if pin else existing.get("pin_status", PIN_STATUS_NOT_SET),
                     "schedule_type": schedule_type,
@@ -440,26 +571,48 @@ class KwiksetLockManager:
                     "allowed_end_time": payload.get(ATTR_ALLOWED_END_TIME) or None,
                     "expiration_behavior": payload.get(ATTR_EXPIRATION_BEHAVIOR)
                     or existing.get("expiration_behavior")
+                    or self.settings.get("default_expiration_behavior")
                     or EXPIRATION_DEACTIVATE,
                     "notes": payload.get(ATTR_NOTES) or "",
                     "updated_at": timestamp,
-                    "last_sync_at": timestamp,
                     "needs_attention": False,
+                    "schedule_failures": 0,
+                    "last_schedule_error": None,
                 }
             )
+            existing.pop("one_time_used", None)
             existing["schedule_status"] = schedule_status(existing)
             if contains_plaintext_secret(existing):
                 raise HomeAssistantError("Refusing to store credential material")
             self.data["users"][str(assigned_user_id)] = sanitize_for_storage(existing)
             self._add_audit(
                 "create_or_update_user",
-                f"Updated user {assigned_user_id}",
+                f"Updated user {assigned_user_id}" + (" (verified on lock)" if combined_user_code_used else ""),
                 {"user_id": assigned_user_id, "display_name": display_name},
             )
             await self.store.async_save(self.data)
 
+        # The lock, not this metadata, decides lock_user_present / pin_status.
         await self.async_refresh_users(silent=True)
         return {"user_id": assigned_user_id, "credential_slot": credential_slot}
+
+    def _validate_combined_request(self, schedule_type: str, active: bool, start_in_future: bool) -> None:
+        """Reject requests a combined-storage lock cannot carry out safely."""
+
+        if start_in_future:
+            raise LockManagerValidationError(
+                "This lock cannot hold a PIN that is not yet valid: any PIN written now works "
+                "immediately. Create this user when access should begin."
+            )
+        if schedule_type == SCHEDULE_CONTRACTOR:
+            raise LockManagerValidationError(
+                "Day/time windows need the lock to re-enable a user later, which this lock cannot "
+                "do without the PIN. Use a temporary date range instead."
+            )
+        if not active:
+            raise LockManagerValidationError(
+                "This lock cannot store an inactive user. Save the user as active, or leave them off the lock."
+            )
 
     async def async_set_pin(
         self,
@@ -474,8 +627,17 @@ class KwiksetLockManager:
             raise LockManagerValidationError("PIN and confirmation must match")
         clean_pin = validate_pin(pin, self._capabilities())
         user_id = validate_user_id(user_id, int(self._capabilities().get("max_users", 250)))
+        await self._check_duplicate_pin(clean_pin, exclude_slot=user_id)
+
+        if self._is_combined_lock():
+            # Slot == user on these locks; writing the PIN (re)creates the user active.
+            assigned_slot = await self._set_user_code_combined(user_id, clean_pin)
+            await self._record_pin_set(user_id, assigned_slot, active=True)
+            return {"user_id": user_id, "credential_slot": assigned_slot}
         if credential_slot in ("", None):
             credential_slot = self.data.get("users", {}).get(str(user_id), {}).get("credential_slot")
+        if credential_slot in ("", None):
+            credential_slot = user_id
         if credential_slot:
             credential_slot = validate_credential_slot(credential_slot, self._max_pin_slots(self._capabilities()))
 
@@ -486,23 +648,43 @@ class KwiksetLockManager:
         }
         if credential_slot:
             service_data["credential_slot"] = credential_slot
-        response = await self._call_zwave(ZWAVE_SET_CREDENTIAL, service_data, return_response=True)
+        try:
+            response = await self._call_zwave(ZWAVE_SET_CREDENTIAL, service_data, return_response=True)
+        except HomeAssistantError as err:
+            if not self._requires_combined_user_code(err):
+                raise
+            await self._set_storage_mode(STORAGE_MODE_COMBINED)
+            assigned_slot = await self._set_user_code_combined(user_id, clean_pin)
+            await self._record_pin_set(user_id, assigned_slot, active=True)
+            return {"user_id": user_id, "credential_slot": assigned_slot}
         response_slot = self._response_field(response, "credential_slot", credential_slot)
         assigned_slot = int(response_slot) if response_slot is not None else credential_slot
         if assigned_slot is None:
             raise HomeAssistantError("Z-Wave JS did not return a credential slot")
+        await self._record_pin_set(user_id, assigned_slot, active=None)
+        return {"user_id": user_id, "credential_slot": assigned_slot}
+
+    async def _record_pin_set(self, user_id: int, slot: int, active: bool | None) -> None:
+        """Record a successful PIN write and clear failure state."""
 
         timestamp = now_iso()
         async with self._lock:
             user = self.data.setdefault("users", {}).setdefault(str(user_id), default_user_metadata(user_id, timestamp))
-            user["credential_slot"] = assigned_slot
+            user["credential_slot"] = slot
             user["pin_status"] = PIN_STATUS_SET
+            if active is not None:
+                user["active"] = active
             user["updated_at"] = timestamp
-            user["last_sync_at"] = timestamp
+            user["needs_attention"] = False
+            user["schedule_failures"] = 0
+            user["last_schedule_error"] = None
+            user.pop("one_time_used", None)
+            if user.get("schedule_status") == SCHEDULE_STATUS_EXPIRED:
+                user["schedule_type"] = SCHEDULE_PERMANENT
+            user["schedule_status"] = schedule_status(user)
             self._add_audit("set_pin", f"Set PIN for user {user_id}", {"user_id": user_id})
             await self.store.async_save(self.data)
         await self.async_refresh_users(silent=True)
-        return {"user_id": user_id, "credential_slot": assigned_slot}
 
     async def async_activate_user(self, user_id: int) -> None:
         """Activate a user on the lock."""
@@ -514,40 +696,65 @@ class KwiksetLockManager:
 
         await self._set_user_active(user_id, False, "deactivate_user")
 
-    async def async_delete_credential(self, user_id: int, credential_slot: int | None = None) -> None:
-        """Delete one PIN credential from the lock."""
+    async def async_delete_credential(
+        self,
+        user_id: int,
+        credential_slot: int | None = None,
+        *,
+        enforce_destructive_gate: bool = True,
+    ) -> None:
+        """Delete one PIN credential from the lock.
 
-        self._require_destructive_enabled()
+        The destructive-actions gate applies to manual deletes only. Expiration
+        is a revocation (the safe direction) and must never be blocked by it.
+        """
+
+        if enforce_destructive_gate:
+            self._require_destructive_enabled()
         user_id = validate_user_id(user_id, int(self._capabilities().get("max_users", 250)))
         stored = self.data.get("users", {}).get(str(user_id), {})
         slot = credential_slot or stored.get("credential_slot")
+        if not slot and self._is_combined_lock():
+            slot = user_id
         if not slot:
             raise LockManagerValidationError("Credential slot is required")
         slot = validate_credential_slot(slot, self._max_pin_slots(self._capabilities()))
-        await self._call_zwave(
-            ZWAVE_DELETE_CREDENTIAL,
-            {
-                "user_id": user_id,
-                "credential_type": CREDENTIAL_TYPE_PIN_CODE,
-                "credential_slot": slot,
-            },
-        )
+        if self._is_combined_lock():
+            await self._clear_user_code(slot)
+        else:
+            await self._call_zwave(
+                ZWAVE_DELETE_CREDENTIAL,
+                {
+                    "user_id": user_id,
+                    "credential_type": CREDENTIAL_TYPE_PIN_CODE,
+                    "credential_slot": slot,
+                },
+            )
         timestamp = now_iso()
         async with self._lock:
             user = self.data.setdefault("users", {}).setdefault(str(user_id), default_user_metadata(user_id, timestamp))
             user["credential_slot"] = None
             user["pin_status"] = PIN_STATUS_NOT_SET
+            user["needs_attention"] = False
             user["updated_at"] = timestamp
+            if self._is_combined_lock():
+                user["active"] = False
+                user["lock_user_present"] = False
             self._add_audit("delete_credential", f"Deleted credential for user {user_id}", {"user_id": user_id})
             await self.store.async_save(self.data)
         await self.async_refresh_users(silent=True)
 
-    async def async_delete_user(self, user_id: int) -> None:
+    async def async_delete_user(self, user_id: int, *, enforce_destructive_gate: bool = True) -> None:
         """Delete a user and their credentials from the lock."""
 
-        self._require_destructive_enabled()
+        if enforce_destructive_gate:
+            self._require_destructive_enabled()
         user_id = validate_user_id(user_id, int(self._capabilities().get("max_users", 250)))
-        await self._call_zwave(ZWAVE_DELETE_USER, {"user_id": user_id})
+        try:
+            await self._call_zwave(ZWAVE_DELETE_USER, {"user_id": user_id})
+        except HomeAssistantError:
+            # Legacy User Code locks: clearing the slot removes the user.
+            await self._clear_user_code(user_id)
         async with self._lock:
             self.data.setdefault("users", {}).pop(str(user_id), None)
             self._add_audit("delete_user", f"Deleted user {user_id}", {"user_id": user_id})
@@ -596,18 +803,37 @@ class KwiksetLockManager:
 
         users = list(self.data.get("users", {}).values())
         for user in users:
-            action = scheduled_action(user)
             user_id = user.get("user_id")
+            if schedule_retries_exhausted(user):
+                continue  # Waiting for a person to act; don't keep hitting the lock.
+            action = scheduled_action(user)
+            if action == "none":
+                continue
             try:
-                if action == "activate":
+                if action == "expire":
+                    await self._expire_user(user_id, user.get("expiration_behavior") or EXPIRATION_DEACTIVATE)
+                elif self._is_combined_lock() and not user.get("lock_user_present"):
+                    # Nothing on the lock to deactivate; activation needs the PIN.
+                    if action == "activate":
+                        await self._mark_needs_attention(
+                            user_id,
+                            "Lock cannot re-enable this user without the PIN. Use Set PIN to restore access.",
+                            exhaust=True,
+                        )
+                elif action == "activate":
                     await self._set_user_active(user_id, True, "scheduled_activate")
                     await self._notify("Temporary lock user activated", f"{user.get('display_name')} is now active")
                 elif action == "deactivate":
                     await self._set_user_active(user_id, False, "scheduled_deactivate")
-                elif action == "expire":
-                    await self._expire_user(user_id, user.get("expiration_behavior") or EXPIRATION_DEACTIVATE)
             except Exception as err:  # noqa: BLE001
-                await self._mark_needs_attention(user_id, f"Scheduled action failed: {err}")
+                await self._mark_needs_attention(user_id, f"Scheduled {action} failed: {err}")
+                if action in ("expire", "deactivate"):
+                    await self._notify(
+                        "Lock access NOT revoked",
+                        f"{user.get('display_name') or f'User {user_id}'} should have lost access but the "
+                        f"lock write failed: {err}. Remove the code manually.",
+                        critical=True,
+                    )
 
         async with self._lock:
             self.data["last_schedule_reconcile_at"] = now_iso()
@@ -679,18 +905,28 @@ class KwiksetLockManager:
         """Set the active flag on a lock user."""
 
         user_id = validate_user_id(user_id, int(self._capabilities().get("max_users", 250)))
+        if self._is_combined_lock():
+            await self._set_user_active_combined(user_id, active, audit_action)
+            return
         stored = self.data.get("users", {}).get(str(user_id), {})
         user_type = stored.get("user_type") or USER_TYPE_GENERAL
         credential_rule = stored.get("credential_rule") or CREDENTIAL_RULE_SINGLE
-        await self._call_zwave(
-            ZWAVE_SET_USER,
-            {
-                "user_id": user_id,
-                "user_type": user_type,
-                "credential_rule": credential_rule,
-                "active": active,
-            },
-        )
+        try:
+            await self._set_user_with_fallback(
+                {
+                    "user_id": user_id,
+                    "user_type": user_type,
+                    "credential_rule": credential_rule,
+                    "active": active,
+                },
+                allow_omit_active=False,
+            )
+        except HomeAssistantError as err:
+            if not self._requires_combined_user_code(err):
+                raise
+            await self._set_storage_mode(STORAGE_MODE_COMBINED)
+            await self._set_user_active_combined(user_id, active, audit_action)
+            return
         timestamp = now_iso()
         async with self._lock:
             user = self.data.setdefault("users", {}).setdefault(str(user_id), default_user_metadata(user_id, timestamp))
@@ -699,33 +935,70 @@ class KwiksetLockManager:
             user["updated_at"] = timestamp
             user["last_sync_at"] = timestamp
             user["needs_attention"] = False
+            user["schedule_failures"] = 0
+            user["last_schedule_error"] = None
             user["schedule_status"] = schedule_status(user)
             self._add_audit(audit_action, f"{'Activated' if active else 'Deactivated'} user {user_id}", {"user_id": user_id})
             await self.store.async_save(self.data)
 
-    async def _expire_user(self, user_id: int, behavior: str) -> None:
-        """Apply an expiration behavior."""
+    async def _set_user_active_combined(self, user_id: int, active: bool, audit_action: str) -> None:
+        """Activate/deactivate on a lock that stores users and PINs together."""
 
+        if active:
+            raise HomeAssistantError(
+                "This lock cannot re-enable a user without the PIN. Use Set PIN to restore access."
+            )
+        await self._clear_user_code(user_id)
+        timestamp = now_iso()
+        async with self._lock:
+            user = self.data.setdefault("users", {}).setdefault(str(user_id), default_user_metadata(user_id, timestamp))
+            user["active"] = False
+            user["lock_user_present"] = False
+            user["pin_status"] = PIN_STATUS_NOT_SET
+            user["credential_slot"] = None
+            user["needs_attention"] = False
+            user["schedule_failures"] = 0
+            user["last_schedule_error"] = None
+            user["updated_at"] = timestamp
+            user["schedule_status"] = schedule_status(user)
+            self._add_audit(audit_action, f"Revoked code for user {user_id} (lock cannot hold inactive users)", {"user_id": user_id})
+            await self.store.async_save(self.data)
+        await self.async_refresh_users(silent=True)
+
+    async def _expire_user(self, user_id: int, behavior: str) -> None:
+        """Apply an expiration behavior. Never gated: expiring access is a revocation."""
+
+        stored = self.data.get("users", {}).get(str(user_id), {})
+        if self._is_combined_lock() and not stored.get("lock_user_present"):
+            await self._mark_expired(user_id)
+            return
         if behavior == EXPIRATION_DELETE_USER:
-            self._require_destructive_enabled()
-            await self.async_delete_user(user_id)
+            await self.async_delete_user(user_id, enforce_destructive_gate=False)
             await self._notify("Temporary lock user expired", f"Deleted user {user_id}")
             return
-        if behavior == EXPIRATION_DELETE_CREDENTIAL:
-            self._require_destructive_enabled()
-            await self.async_delete_credential(user_id)
-            await self._notify("Temporary lock user expired", f"Deleted credential for user {user_id}")
+        if behavior == EXPIRATION_DELETE_CREDENTIAL or self._is_combined_lock():
+            await self.async_delete_credential(user_id, enforce_destructive_gate=False)
+            await self._mark_expired(user_id)
+            await self._notify("Temporary lock user expired", f"Removed the PIN for user {user_id}")
             return
         await self.async_deactivate_user(user_id)
+        await self._mark_expired(user_id)
+        await self._notify("Temporary lock user expired", f"Deactivated user {user_id}")
+
+    async def _mark_expired(self, user_id: int) -> None:
         timestamp = now_iso()
         async with self._lock:
             user = self.data.get("users", {}).get(str(user_id))
             if user:
-                user["schedule_status"] = "expired"
+                user["schedule_status"] = SCHEDULE_STATUS_EXPIRED
+                user["active"] = False
+                user["needs_attention"] = False
+                user["schedule_failures"] = 0
+                user["last_schedule_error"] = None
                 user["updated_at"] = timestamp
                 user.pop("one_time_used", None)
+                self._add_audit("expired", f"User {user_id} expired", {"user_id": user_id})
                 await self.store.async_save(self.data)
-        await self._notify("Temporary lock user expired", f"Deactivated user {user_id}")
 
     async def _call_zwave(
         self,
@@ -745,11 +1018,271 @@ class KwiksetLockManager:
                 return_response=return_response,
             )
         except Exception as err:  # noqa: BLE001
-            raise HomeAssistantError(f"Z-Wave JS action {service} failed") from err
+            if return_response and self._looks_like_response_unsupported(err):
+                try:
+                    await self.hass.services.async_call(
+                        ZWAVE_DOMAIN,
+                        service,
+                        service_data or {},
+                        target={ATTR_ENTITY_ID: self.lock_entity_id},
+                        blocking=True,
+                        return_response=False,
+                    )
+                    return None
+                except Exception as retry_err:  # noqa: BLE001
+                    detail = self._safe_error_detail(service, retry_err, service_data)
+                    raise HomeAssistantError(f"Z-Wave JS action {service} failed{detail}") from retry_err
+            detail = self._safe_error_detail(service, err, service_data)
+            raise HomeAssistantError(f"Z-Wave JS action {service} failed{detail}") from err
 
-    async def _notify(self, title: str, message: str) -> None:
-        """Send an optional notification."""
+    async def _set_user_with_fallback(
+        self,
+        service_data: dict[str, Any],
+        allow_omit_active: bool,
+    ) -> dict[str, Any] | None:
+        """Call set_user, retrying without optional fields some locks reject."""
 
+        variants = self._set_user_variants(service_data, allow_omit_active)
+        last_error: HomeAssistantError | None = None
+        for index, variant in enumerate(variants):
+            try:
+                response = await self._call_zwave(ZWAVE_SET_USER, variant, return_response=True)
+                if index:
+                    self._add_audit(
+                        "set_user_retry",
+                        "Z-Wave JS accepted a reduced set_user payload",
+                        {"user_id": variant.get("user_id"), "fields": sorted(variant)},
+                    )
+                return response
+            except HomeAssistantError as err:
+                last_error = err
+        if last_error:
+            async with self._lock:
+                self._add_audit(
+                    "set_user_failed",
+                    str(last_error),
+                    {
+                        "user_id": service_data.get("user_id"),
+                        "attempted_fields": [sorted(variant) for variant in variants],
+                    },
+                )
+                await self.store.async_save(self.data)
+            raise last_error
+        return None
+
+    async def _set_user_code_combined(self, user_id: int, pin: str) -> int:
+        """Write user + PIN in one operation, then confirm the lock reports it.
+
+        Locks that keep users and codes together (legacy User Code CC, e.g.
+        Kwikset 918) reject a user without a PIN (Z-Wave JS ZW0322). Write both
+        together and read the slot back, because these locks may silently drop a
+        write (most often a PIN that duplicates another slot).
+        """
+
+        await self._set_storage_mode(STORAGE_MODE_COMBINED)
+        writers: list[tuple[str, dict[str, Any], bool]] = [
+            (
+                ZWAVE_SET_USER,
+                {
+                    "user_id": user_id,
+                    "user_type": USER_TYPE_GENERAL,
+                    "active": True,
+                    "credential_type": CREDENTIAL_TYPE_PIN_CODE,
+                    "credential_slot": user_id,
+                    "credential_data": pin,
+                },
+                True,
+            ),
+            (ZWAVE_SET_LOCK_USERCODE, {"code_slot": user_id, "usercode": pin}, False),
+        ]
+        errors: list[str] = []
+        for service, data, wants_response in writers:
+            try:
+                response = await self._call_zwave(service, data, return_response=wants_response)
+            except HomeAssistantError as err:
+                errors.append(str(err))
+                continue
+            assigned = int(self._response_field(response, "user_id", user_id) or user_id)
+            if assigned != user_id:
+                raise HomeAssistantError(
+                    f"The lock stored this user in slot {assigned} instead of {user_id}. "
+                    "Refresh users and check the slot before making more changes."
+                )
+            if await self._verify_user_present(user_id):
+                async with self._lock:
+                    self._add_audit(
+                        "combined_user_code_set",
+                        f"User {user_id} written with PIN and confirmed on the lock",
+                        {"user_id": user_id, "credential_slot": user_id, "method": service},
+                    )
+                    await self.store.async_save(self.data)
+                return user_id
+            errors.append(f"{service}: write accepted but the lock did not report user {user_id}")
+
+        async with self._lock:
+            self._add_audit(
+                "combined_user_code_failed",
+                "Lock did not confirm the user/PIN write",
+                {"user_id": user_id, "attempts": errors},
+            )
+            await self.store.async_save(self.data)
+        raise HomeAssistantError(
+            f"The lock did not confirm user {user_id}. On Kwikset locks this usually means the "
+            "PIN duplicates an existing code or is outside 4-8 digits. Try a different PIN."
+        )
+
+    async def _verify_user_present(self, user_id: int) -> bool:
+        """Force a live read of a User Code slot and confirm Z-Wave JS reports the user."""
+
+        return await self._verify_slot(user_id, expect_present=True)
+
+    async def _verify_slot(self, user_id: int, expect_present: bool) -> bool:
+        for attempt in range(VERIFY_ATTEMPTS):
+            try:
+                # Refreshes the Z-Wave JS value cache from the lock (no response data).
+                await self._call_zwave(
+                    ZWAVE_INVOKE_CC_API,
+                    {
+                        "command_class": ZWAVE_USER_CODE_COMMAND_CLASS,
+                        "method_name": "get",
+                        "parameters": [user_id],
+                    },
+                )
+            except HomeAssistantError as err:
+                _LOGGER.debug("User Code get for slot %s failed: %s", user_id, err)
+            try:
+                response = await self._call_zwave(ZWAVE_GET_USERS, return_response=True)
+            except HomeAssistantError as err:
+                _LOGGER.debug("get_users during verification failed: %s", err)
+                response = None
+            users = normalize_users_response(response, self.lock_entity_id).get("users", [])
+            present = any(int(user.get("user_id") or 0) == user_id for user in users)
+            if present == expect_present:
+                return True
+            if attempt < VERIFY_ATTEMPTS - 1:
+                await asyncio.sleep(VERIFY_DELAY_SECONDS)
+        return False
+
+    async def _clear_user_code(self, slot: int) -> None:
+        """Remove a PIN (and therefore the user) from a combined-storage lock, verified."""
+
+        try:
+            await self._call_zwave(ZWAVE_CLEAR_LOCK_USERCODE, {"code_slot": slot})
+        except HomeAssistantError:
+            await self._call_zwave(ZWAVE_DELETE_USER, {"user_id": slot})
+        if not await self._verify_slot(slot, expect_present=False):
+            raise HomeAssistantError(f"The lock still reports a code in slot {slot} after clearing it")
+
+    async def _check_duplicate_pin(self, pin: str, exclude_slot: int | None = None) -> None:
+        """Refuse a PIN that matches another slot. Compared in memory only, never stored."""
+
+        try:
+            response = await self._call_zwave(ZWAVE_GET_LOCK_USERCODE, return_response=True)
+        except HomeAssistantError:
+            return  # Lock without User Code CC values; the lock itself will reject duplicates.
+        payload = response.get(self.lock_entity_id, response) if isinstance(response, dict) else {}
+        if not isinstance(payload, dict):
+            return
+        for slot, entry in payload.items():
+            try:
+                slot_number = int(slot)
+            except (TypeError, ValueError):
+                continue
+            if exclude_slot is not None and slot_number == int(exclude_slot):
+                continue
+            if isinstance(entry, dict) and entry.get("in_use") and str(entry.get("usercode") or "") == pin:
+                raise LockManagerValidationError(
+                    f"That PIN is already used by slot {slot_number}. Kwikset locks reject duplicate codes."
+                )
+
+    def _requires_combined_user_code(self, err: Exception) -> bool:
+        """Return True when a lock rejected split user and credential writes."""
+
+        detail = str(err).lower()
+        return (
+            "zw0322" in detail
+            or "z-wave error 322" in detail
+            or "users and codes must be stored together" in detail
+            or "adduser" in detail
+        )
+
+    def _set_user_variants(
+        self,
+        service_data: dict[str, Any],
+        allow_omit_active: bool,
+    ) -> list[dict[str, Any]]:
+        """Return ordered set_user payload variants."""
+
+        variants: list[dict[str, Any]] = []
+
+        def add_variant(payload: dict[str, Any]) -> None:
+            clean = {key: value for key, value in payload.items() if value is not None}
+            if clean not in variants:
+                variants.append(clean)
+
+        add_variant(service_data)
+        if "credential_rule" in service_data:
+            add_variant({key: value for key, value in service_data.items() if key != "credential_rule"})
+        if allow_omit_active and "active" in service_data:
+            add_variant({key: value for key, value in service_data.items() if key != "active"})
+            add_variant(
+                {
+                    key: value
+                    for key, value in service_data.items()
+                    if key not in {"credential_rule", "active"}
+                }
+            )
+        if allow_omit_active and service_data.get("user_type") == USER_TYPE_GENERAL:
+            minimal: dict[str, Any] = {"user_id": service_data["user_id"]}
+            if "user_name" in service_data:
+                minimal["user_name"] = service_data["user_name"]
+            add_variant(minimal)
+        return variants
+
+    def _safe_error_detail(
+        self, service: str, err: Exception, service_data: dict[str, Any] | None = None
+    ) -> str:
+        """Return a user-facing error detail without exposing credentials."""
+
+        carries_secret = bool(service_data) and any(key in service_data for key in _SECRET_SERVICE_KEYS)
+        detail = str(err).strip()
+        if service == ZWAVE_SET_CREDENTIAL or carries_secret:
+            # Keep the Z-Wave error code (safe and actionable), drop everything else.
+            code = next((part for part in detail.replace("(", " ").replace(")", " ").split() if part.startswith("ZW")), None)
+            suffix = f" ({code})" if code else ""
+            return f"{suffix}. Check Home Assistant logs for the detailed credential error"
+        if not detail:
+            return ""
+        return f": {detail}"
+
+    def _looks_like_response_unsupported(self, err: Exception) -> bool:
+        """Return True when a HA action failed only because response data was requested."""
+
+        detail = str(err).lower()
+        return "response" in detail and ("not support" in detail or "does not support" in detail)
+
+    async def _notify(self, title: str, message: str, critical: bool = False) -> None:
+        """Send a notification.
+
+        Critical events (failed revocation, jam, duplicate PIN, unknown or
+        emergency user) always raise a persistent notification, whatever the
+        notifications setting says.
+        """
+
+        if critical:
+            try:
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "create",
+                    {
+                        "title": f"Kwikset Lock Manager: {title}",
+                        "message": message,
+                        "notification_id": f"{DOMAIN}_{self.entry.entry_id}_{title.lower().replace(' ', '_')}",
+                    },
+                    blocking=False,
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Could not create persistent notification: %s", err)
         if not self.settings.get("notifications_enabled") or not self.notify_service:
             return
         if "." not in self.notify_service:
@@ -836,23 +1369,38 @@ class KwiksetLockManager:
 
         if not self.settings.get("audit_log_enabled", True):
             return
+        log = self.data.setdefault("audit_log", [])
+        clean_details = sanitize_for_storage(details)
+        last = log[-1] if log else None
+        if (
+            last
+            and last.get("action") == action
+            and last.get("message") == message
+            and (last.get("details") or {}).get("user_id") == clean_details.get("user_id")
+        ):
+            # Collapse repeats so one failing user can't flush the history.
+            last["count"] = int(last.get("count") or 1) + 1
+            last["last_timestamp"] = now_iso()
+            return
         entry = {
             "timestamp": now_iso(),
             "action": action,
             "message": message,
-            "details": sanitize_for_storage(details),
+            "details": clean_details,
         }
-        self.data.setdefault("audit_log", []).append(entry)
+        log.append(entry)
         self.data["audit_log"] = self.data["audit_log"][-MAX_AUDIT_EVENTS:]
 
-    async def _mark_needs_attention(self, user_id: int | None, message: str) -> None:
-        """Mark a user as needing attention after a failed scheduled action."""
+    async def _mark_needs_attention(self, user_id: int | None, message: str, exhaust: bool = False) -> None:
+        """Record a failed scheduled action; stop retrying after MAX_SCHEDULE_FAILURES."""
 
         if user_id is None:
             return
         timestamp = now_iso()
         async with self._lock:
             user = self.data.setdefault("users", {}).setdefault(str(user_id), default_user_metadata(user_id, timestamp))
+            failures = int(user.get("schedule_failures") or 0) + 1
+            user["schedule_failures"] = MAX_SCHEDULE_FAILURES if exhaust else failures
             user["needs_attention"] = True
             user["schedule_status"] = "needs_attention"
             user["last_schedule_error"] = message

@@ -7,8 +7,9 @@ metadata safety can be tested without a running Home Assistant instance.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timezone, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .const import (
     CATEGORY_OTHER,
@@ -16,6 +17,7 @@ from .const import (
     CREDENTIAL_TYPE_PIN_CODE,
     DEFAULT_KWIKSET_918_CAPABILITIES,
     EXPIRATION_DEACTIVATE,
+    MAX_SCHEDULE_FAILURES,
     PIN_STATUS_NEEDS_SYNC,
     PIN_STATUS_NOT_SET,
     PIN_STATUS_SET,
@@ -65,6 +67,31 @@ USER_ID_KEYS = {
 
 class LockManagerValidationError(ValueError):
     """Raised when user input would create an unsafe or invalid lock action."""
+
+
+# Local timezone used for contractor day/time windows. Datetimes are stored in
+# UTC, but "Mon 08:00-17:00" is a wall-clock rule in the home's timezone. The
+# coordinator sets this from hass.config.time_zone at startup.
+_LOCAL_TZ: tzinfo | None = None
+
+
+def set_local_timezone(tz_name: str | None) -> None:
+    """Set the timezone used to evaluate day/time windows."""
+
+    global _LOCAL_TZ  # noqa: PLW0603 - module-level config for pure helpers
+    if not tz_name:
+        _LOCAL_TZ = None
+        return
+    try:
+        _LOCAL_TZ = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        _LOCAL_TZ = None
+
+
+def local_timezone() -> tzinfo:
+    """Return the configured local timezone, or the host timezone."""
+
+    return _LOCAL_TZ or datetime.now().astimezone().tzinfo or timezone.utc
 
 
 def now_iso() -> str:
@@ -284,6 +311,16 @@ def default_user_metadata(user_id: int, timestamp: str | None = None) -> dict[st
     }
 
 
+def schedule_retries_exhausted(user: dict[str, Any]) -> bool:
+    """Return True once scheduled actions for a user have failed too often."""
+
+    try:
+        failures = int(user.get("schedule_failures") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    return failures >= MAX_SCHEDULE_FAILURES
+
+
 def reconcile_metadata_with_lock_users(
     metadata_users: dict[str, Any], users_response: dict[str, Any], timestamp: str | None = None
 ) -> dict[str, Any]:
@@ -311,7 +348,7 @@ def reconcile_metadata_with_lock_users(
                 "lock_user_present": True,
                 "last_sync_at": stamp,
                 "updated_at": stamp,
-                "needs_attention": False,
+                "needs_attention": schedule_retries_exhausted(existing),
             }
         )
         existing["schedule_status"] = schedule_status(existing)
@@ -327,7 +364,11 @@ def reconcile_metadata_with_lock_users(
         existing["lock_user_present"] = False
         existing["active"] = False
         existing["last_sync_at"] = stamp
-        existing["needs_attention"] = existing.get("pin_status") == PIN_STATUS_SET
+        # A user we believe holds a PIN but the lock does not report is a sync
+        # problem. Keep flagging it on every refresh (not just the first), so the
+        # scheduler does not alternate between "needs attention" and retrying.
+        expected_pin = existing.get("pin_status") in (PIN_STATUS_SET, PIN_STATUS_NEEDS_SYNC)
+        existing["needs_attention"] = expected_pin or schedule_retries_exhausted(existing)
         if existing.get("pin_status") == PIN_STATUS_SET:
             existing["pin_status"] = PIN_STATUS_NEEDS_SYNC
         existing["schedule_status"] = SCHEDULE_STATUS_NEEDS_ATTENTION if existing["needs_attention"] else schedule_status(existing)
@@ -366,7 +407,10 @@ def schedule_status(user: dict[str, Any], now: datetime | None = None) -> str:
 def within_allowed_window(user: dict[str, Any], now: datetime | None = None) -> bool:
     """Return whether a contractor schedule is inside its allowed day/time window."""
 
-    current = now or datetime.now(timezone.utc)
+    current = (now or datetime.now(timezone.utc))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    current = current.astimezone(local_timezone())
     days = user.get("allowed_days") or []
     if days:
         current_day = current.strftime("%a").lower()[:3]
@@ -401,7 +445,13 @@ def scheduled_action(user: dict[str, Any], now: datetime | None = None) -> str:
     if start and current < start:
         return "deactivate" if active else "none"
     if end and current >= end:
-        return "expire"
+        # Expire once. Re-running it every cycle would hit the lock for nothing.
+        still_has_access = active or (
+            user.get("lock_user_present")
+            and user.get("pin_status") == PIN_STATUS_SET
+            and user.get("schedule_status") != SCHEDULE_STATUS_EXPIRED
+        )
+        return "expire" if still_has_access else "none"
     if schedule_type == SCHEDULE_CONTRACTOR and not within_allowed_window(user, current):
         return "deactivate" if active else "none"
     if schedule_type in (SCHEDULE_TEMPORARY, SCHEDULE_ONE_TIME, SCHEDULE_CONTRACTOR):
@@ -459,3 +509,15 @@ def is_jammed_event(event_data: dict[str, Any]) -> bool:
     """Return True for likely lock-jammed events."""
 
     return "jam" in event_label(event_data).lower()
+
+
+def is_duplicate_code_event(event_data: dict[str, Any]) -> bool:
+    """Return True when the lock rejected a new code as a duplicate.
+
+    Z-Wave Access Control notification (type 6) event 15: "New user code not
+    added due to duplicate code".
+    """
+
+    if event_data.get("type") == 6 and event_data.get("event") == 15:
+        return True
+    return "duplicate" in event_label(event_data).lower()
